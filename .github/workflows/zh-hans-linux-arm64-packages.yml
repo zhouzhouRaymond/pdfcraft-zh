@@ -471,3 +471,27 @@ jobs:
               --title "PdfCraft 简体中文版 ${BUILD_VERSION} (${SHA:0:7}) · Linux arm64 AppImage+deb · 非官方" \
               --notes-file "$notes" --latest "${assets[@]}"
           fi
+
+                - name: 诊断：打印补丁锚点相关代码
+        if: failure()
+        shell: bash
+        run: |
+          echo "===== layout.rs 中 undrawable / cjk 相关位置 ====="
+          grep -n "undrawable\|drawable\|is_cjk\|cjk_has" src/crates/edit/src/added/layout.rs || true
+          echo "===== layout.rs 前 80 行 ====="
+          sed -n '1,80p' src/crates/edit/src/added/layout.rs
+          echo "===== draw.rs 前 60 行（import 区） ====="
+          sed -n '1,60p' src/crates/edit/src/added/draw.rs
+          echo "===== regen 脚本中这三处锚点的定义 ====="
+          grep -n "is_cjk\|cjk_has\|first_undrawable\|import" builder/tools/regen-patch.py | head -60 || true
+
+      - name: 诊断：上传相关源码
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: patch-diagnostic
+          path: |
+            src/crates/edit/src/added/layout.rs
+            src/crates/edit/src/added/draw.rs
+            builder/tools/regen-patch.py
+          if-no-files-found: warn
