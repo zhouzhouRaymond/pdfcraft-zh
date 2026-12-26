@@ -1,0 +1,38 @@
+name: 诊断补丁锚点
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '要诊断的上游 ref'
+        required: true
+        default: 'main'
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: builder, fetch-depth: 1 }
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/pdfcraft
+          ref: ${{ inputs.upstream_ref }}
+          path: src
+          fetch-depth: 1
+      - name: 打印三处锚点现场
+        shell: bash
+        run: |
+          L=src/crates/edit/src/added/layout.rs
+          D=src/crates/edit/src/added/draw.rs
+          echo "### REF = $(git -C src rev-parse HEAD)"
+          echo "### 1) layout.rs 中 undrawable / cjk / 相关函数名"
+          grep -n "undrawable\|drawable\|is_cjk\|cjk_has" "$L" || true
+          echo "### 2) layout.rs 中含 undrawable 的函数全文"
+          awk '/fn [a-z_]*undrawable/{f=1} f{print NR": "$0} f&&/^}/{f=0}' "$L"
+          echo "### 3) layout.rs 第 150-230 行（原补丁瞄准的区域）"
+          sed -n '150,230p' "$L"
+          echo "### 4) layout.rs 第 1-45 行（导入区）"
+          sed -n '1,45p' "$L"
+          echo "### 5) draw.rs 第 1-45 行（导入区）"
+          sed -n '1,45p' "$D"
+          echo "### 6) regen-patch.py 里这三处锚点的定义"
+          grep -n -B2 -A8 "is_cjk\|first_undrawable" builder/tools/regen-patch.py | head -140 || true
