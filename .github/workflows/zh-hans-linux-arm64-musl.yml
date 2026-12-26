@@ -1,0 +1,331 @@
+# ---------------------------------------------------------------------------
+# 从上游源码构建「简体中文」版 PdfCraft 的 Linux ARM64 musl 桌面应用包
+# （便携 tar.gz + 桌面集成脚本），GitHub Actions 版。
+#
+# 与 Gitee Go 版共用同一份 ci/build-linux-arm64-musl.sh（脚本零改动）：
+#   - Gitee 侧的国内镜像（rsproxy/清华 pip/阿里 apt）在这里用环境变量切回官方源；
+#   - Release 改由 gh 原生命令创建/覆盖（脚本里的 Gitee 发布因 MAKE_RELEASE=false 跳过）；
+#   - resolve / keepalive 两个 job 沿用原 Windows 工作流的成熟逻辑。
+#
+# 用法：仓库 → Actions → 左侧选「构建简体中文版 (Linux arm64 musl)」→ Run workflow
+# 可与原 Windows 工作流共存于同一仓库；Release 标签带 -linux-arm64-musl 后缀，互不覆盖。
+# ---------------------------------------------------------------------------
+
+name: 构建简体中文版 (Linux arm64 musl)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '上游分支或 tag。main = 最新开发版（含简体中文）；也可填 v0.2.2 这类 tag'
+        required: true
+        default: 'main'
+      version_suffix:
+        description: '版本后缀，用来和官方版文件名区分开'
+        required: true
+        default: 'zh.1'
+      toolchain_method:
+        description: '交叉工具链：zigbuild（默认）或 musl-cross'
+        type: choice
+        options: [zigbuild, musl-cross]
+        default: zigbuild
+      make_release:
+        description: '构建完成后自动创建 Release，方便直接下载'
+        type: boolean
+        default: true
+
+  # 自动跟版：每天 UTC 22:00（北京时间次日 06:00）检查上游最新 Release
+  schedule:
+    - cron: '0 22 * * *'
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: storytold/pdfcraft
+  CRAFT_I18N_REPO: storytold/craft-i18n
+  CRAFT_I18N_CATALOG: locales/zh-hans/pdfcraft.tsv
+  ZH_CATALOG_LEGACY: crates/ui-egui/src/i18n/zh-hans.tsv
+
+concurrency:
+  group: zh-hans-linux-arm64-musl
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: 确定构建目标
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.r.outputs.ref }}
+      sha: ${{ steps.r.outputs.sha }}
+      short_sha: ${{ steps.r.outputs.short_sha }}
+      version_suffix: ${{ steps.r.outputs.version_suffix }}
+      release_tag: ${{ steps.r.outputs.release_tag }}
+      should_build: ${{ steps.r.outputs.should_build }}
+      make_release: ${{ steps.r.outputs.make_release }}
+      reason: ${{ steps.r.outputs.reason }}
+    steps:
+      - name: 解析分支 / 版本并校验中文词条
+        id: r
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          INPUT_SUFFIX: ${{ inputs.version_suffix }}
+          INPUT_RELEASE: ${{ inputs.make_release }}
+        run: |
+          set -uo pipefail
+
+          skip() {
+            echo "$1"
+            {
+              echo "should_build=false"
+              echo "reason=$1"
+              echo "ref=${ref:-}"
+              echo "sha=${sha:-}"
+              echo "short_sha=${short:-}"
+              echo "version_suffix=${suffix:-zh.1}"
+              echo "release_tag="
+              echo "make_release=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          ref=""; sha=""; short=""
+
+          if [ -n "${INPUT_REF:-}" ]; then
+            ref="$INPUT_REF"
+            suffix="${INPUT_SUFFIX:-zh.1}"
+            make_release="${INPUT_RELEASE:-true}"
+            reason="手动构建 ref=$ref"
+          else
+            ref="$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            suffix="zh.1"
+            make_release="true"
+            if [ -z "$ref" ]; then
+              skip "上游还没有 Release，跳过"
+            fi
+            reason="定时跟版：上游最新 Release $ref"
+          fi
+
+          sha="$(gh api "repos/$UPSTREAM/commits/$ref" --jq .sha 2>/dev/null || true)"
+          if [ -z "$sha" ]; then
+            skip "找不到上游 ref '$ref'"
+          fi
+          short="${sha:0:7}"
+
+          # 校验简体中文词条：新机制（craft-i18n 独立仓库）+ 旧机制（上游仓库内）都查
+          i18n_rev="$(gh api "repos/$UPSTREAM/contents/craft-i18n.rev?ref=$ref" --jq .content 2>/dev/null | base64 -d 2>/dev/null | tr -d '[:space:]' || true)"
+          if [ -n "$i18n_rev" ]; then
+            if ! gh api "repos/$CRAFT_I18N_REPO/contents/$CRAFT_I18N_CATALOG?ref=$i18n_rev" >/dev/null 2>&1; then
+              echo "::notice::craft-i18n@$i18n_rev 里没有 $CRAFT_I18N_CATALOG，构建出来仍是英文界面，已跳过。"
+              skip "craft-i18n@$i18n_rev 不含简体中文词条，跳过构建"
+            fi
+            echo "上游锁定的 craft-i18n commit：$i18n_rev"
+          elif ! gh api "repos/$UPSTREAM/contents/$ZH_CATALOG_LEGACY?ref=$ref" >/dev/null 2>&1; then
+            echo "::notice::上游 ref '$ref' 不含简体中文词条，构建出来仍是英文界面，已跳过。"
+            skip "ref '$ref' 不含简体中文词条，跳过构建"
+          fi
+
+          # 标签带平台后缀：与 Windows 工作流的 release 互不覆盖
+          safe_ref="$(printf '%s' "$ref" | tr '/' '-')"
+          release_tag="zh-hans-${safe_ref}-linux-arm64-musl"
+
+          {
+            echo "should_build=true"
+            echo "reason=$reason"
+            echo "ref=$ref"
+            echo "sha=$sha"
+            echo "short_sha=$short"
+            echo "version_suffix=$suffix"
+            echo "release_tag=$release_tag"
+            echo "make_release=$make_release"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 中文版构建目标（Linux arm64 musl）"
+            echo ""
+            echo "- 上游 ref：\`$ref\`"
+            echo "- commit：\`$sha\`"
+            echo "- 版本后缀：\`$suffix\`"
+            echo "- Release 标签：\`$release_tag\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  keepalive:
+    name: 保活（防止定时构建被 GitHub 停用）
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 距上次提交超过 50 天则补一个空提交
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          last="$(gh api "repos/${{ github.repository }}/commits?per_page=1" --jq '.[0].commit.committer.date' 2>/dev/null || true)"
+          if [ -z "$last" ]; then
+            echo "::warning::读不到最近提交时间，跳过保活"
+            exit 0
+          fi
+          days=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
+          echo "最近一次提交在 $days 天前（$last）"
+          if [ "$days" -lt 50 ]; then
+            echo "无需保活。"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: 保活提交，避免定时构建被 GitHub 停用 [skip ci]"
+          git push
+          echo "已补空提交，60 天计时已清零。"
+
+  build:
+    name: 构建 Linux arm64 musl 中文包
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: 说明
+        run: echo "构建 ${{ needs.resolve.outputs.reason }}"
+
+      - name: 拉取本仓库（脚本 + overrides + tools）
+        uses: actions/checkout@v4
+        with:
+          path: builder
+          fetch-depth: 1
+
+      # GitHub 跑机器在美国：预装官方源 Rust，脚本检测到 rustup 已存在就不会再走 rsproxy
+      - name: 安装 Rust (stable, aarch64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      # 预置 cargo 配置：脚本只在配置不存在时才写 rsproxy 镜像，这里先占位即可避免
+      - name: 预置 cargo 配置（官方 crates.io 源）
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.cargo"
+          if [ ! -f "$HOME/.cargo/config.toml" ] && [ ! -f "$HOME/.cargo/config" ]; then
+            printf '[net]\ngit-fetch-with-cli = true\n' > "$HOME/.cargo/config.toml"
+          fi
+
+      # 核心构建完全复用 Gitee 版脚本（零改动）：
+      #   拉上游/craft-fonts/craft-i18n → 打补丁(失败自动重生成) → 简中字体四道防呆
+      #   → 补充译文 → 交叉编译 aarch64-unknown-linux-musl（动态 musl）→ ELF/字体校验
+      #   → 打包 tar.gz + 许可证/改动声明。产物在 builder/dist/release/
+      - name: 交叉编译并打包（复用 ci/build-linux-arm64-musl.sh）
+        shell: bash
+        env:
+          UPSTREAM_REF: ${{ needs.resolve.outputs.ref }}
+          VERSION_SUFFIX: ${{ needs.resolve.outputs.version_suffix }}
+          TOOLCHAIN_METHOD: ${{ inputs.toolchain_method || 'zigbuild' }}
+          MUSL_LINKAGE: dynamic
+          STRIP_BINARY: 'true'
+          # Release 由下方 gh 步骤负责；脚本内的 Gitee 发布关闭
+          MAKE_RELEASE: 'false'
+          # 以下把脚本里的国内镜像默认值切回官方源（GitHub 跑机器直连更快）
+          PIP_INDEX: 'https://pypi.org/simple'
+          RUSTUP_DIST_SERVER: 'https://static.rust-lang.org'
+          RUSTUP_UPDATE_ROOT: 'https://static.rust-lang.org/rustup'
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 防 CRLF 行尾（Windows 上编辑提交过的脚本会带 \r，先规范化）
+          sed -i 's/\r$//' builder/ci/build-linux-arm64-musl.sh
+          bash builder/ci/build-linux-arm64-musl.sh
+
+      - name: 列出产物
+        shell: bash
+        run: ls -la builder/dist/release/ builder/dist/release/licenses/
+
+      - name: 上传为 Actions 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdfcraft-zh-hans-${{ needs.resolve.outputs.short_sha }}-linux-arm64-musl
+          path: |
+            builder/dist/release/*.tar.gz
+            builder/dist/release/SHA256SUMS.txt
+            builder/dist/release/BUILD-INFO.txt
+            builder/dist/release/licenses/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 创建 / 更新 Release
+        if: needs.resolve.outputs.make_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          REF: ${{ needs.resolve.outputs.ref }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          BUILD_VERSION="$(awk -F': ' '/^版本:/{print $2}' builder/dist/release/BUILD-INFO.txt)"
+          [ -n "$BUILD_VERSION" ] || { echo "::error::读不到 BUILD-INFO.txt 里的版本号"; exit 1; }
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            printf 'PdfCraft 简体中文版（Linux ARM64 / musl）\n\n'
+            printf '> ⚠️ **非官方构建（unofficial build）** —— 第三方自动构建，**不是官方发布**，\n'
+            printf '> 与原项目作者无隶属、赞助或背书关系。程序采用 MIT OR Apache-2.0 双许可。\n'
+            printf '> **本构建修改了程序源码**（中文输入的绘制与判定、关闭启动联网更新检查），\n'
+            printf '> 被改动的源文件都带 `zh-hans build patch` 声明，完整补丁随 Release 附上。\n\n'
+            printf -- '- 源码来源：`%s @ %s`\n' "$UPSTREAM" "$REF"
+            printf -- '- commit：`%s`\n' "$SHA"
+            printf -- '- 完整版本号：`%s`\n' "$BUILD_VERSION"
+            printf -- '- 目标：`aarch64-unknown-linux-musl`（即 linux/arm64 + musl，动态链接）\n'
+            printf -- '- 界面简中字体：`HarmonyOS Sans SC`（已编译进程序，中文不会渲染成方块）\n\n'
+          } > "$notes"
+          cat >> "$notes" <<'NOTES_EOF'
+          ## 运行方法（Alpine / musl 发行版）
+
+          ```sh
+          apk add libx11 libxcb libxkbcommon libxcursor libxrandr libxi wayland-libs mesa-gl mesa-egl mesa-gles
+          tar xzf pdfcraft-*-linux-arm64-musl.tar.gz && cd pdfcraft-*-linux-arm64-musl
+          sh run.sh          # 便携运行
+          sh install.sh      # 可选：集成到桌面菜单（卸载 sh uninstall.sh）
+          ```
+
+          - 仅适用于 **musl** 系统（需 `/lib/ld-musl-aarch64.so.1`，Alpine 自带）；
+            glibc 系统（Ubuntu/Debian/openEuler 的 ARM 版）不能直接运行本包。
+          - 需要 X11/Wayland 图形会话；界面语言自动跟随系统，
+            也可在 **菜单 → 编辑 → 首选项 → 界面语言 → 简体中文** 手动切换。
+          - 白底页面高对比软光标默认启用，`PDFCRAFT_SOFT_CURSOR=0` 可关闭。
+          - ⚠️ 软件里的「帮助 → 检查更新」指向**官方**发布页（英文包），
+            **下载请回到本仓库的 Releases 页面**。
+
+          ## 许可证、署名与改动声明
+
+          | 附件 | 内容 |
+          |---|---|
+          | `LICENSE-MIT.txt` / `LICENSE-APACHE.txt` | 上游许可证全文 |
+          | `NOTICE.txt` | 上游版权、商标与第三方组件声明 |
+          | `UNOFFICIAL-BUILD-zh-CN.txt` | 本构建改动说明（非官方声明） |
+          | `cjk.patch`（及如有的 `cursor.patch`） | 本次实际使用的源码补丁 |
+
+          便携包内同时含 `LICENSE-MIT`、`LICENSE-APACHE`、`README.md` 及字体许可文件。
+
+          **界面中文字体署名**：本软件使用 **HarmonyOS Sans 字体**，由 Huawei Device Co., Ltd.
+          授权、未经修改地随包分发，许可全文见包内 `OFL-harmonyos-sans-sc.txt`。
+
+          > HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd.
+          NOTES_EOF
+
+          assets=(builder/dist/release/*.tar.gz builder/dist/release/SHA256SUMS.txt builder/dist/release/BUILD-INFO.txt builder/dist/release/licenses/*)
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖产物并刷新说明。"
+            gh release upload "$TAG" --repo "$GH_REPO" "${assets[@]}" --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --notes-file "$notes"
+          else
+            gh release create "$TAG" --repo "$GH_REPO" \
+              --title "PdfCraft 简体中文版 ${BUILD_VERSION} (${SHA:0:7}) · Linux arm64 musl · 非官方构建" \
+              --notes-file "$notes" --latest "${assets[@]}"
+          fi
+
+          echo "下载地址：${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG"
