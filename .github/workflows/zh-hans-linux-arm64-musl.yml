@@ -1,54 +1,44 @@
-# ---------------------------------------------------------------------------
-# 从上游源码构建「简体中文」版 PdfCraft 的 Linux ARM64 musl 桌面应用包
-# （便携 tar.gz + 桌面集成脚本），GitHub Actions 版。
-#
-# 与 Gitee Go 版共用同一份 ci/build-linux-arm64-musl.sh（脚本零改动）：
-#   - Gitee 侧的国内镜像（rsproxy/清华 pip/阿里 apt）在这里用环境变量切回官方源；
-#   - Release 改由 gh 原生命令创建/覆盖（脚本里的 Gitee 发布因 MAKE_RELEASE=false 跳过）；
-#   - resolve / keepalive 两个 job 沿用原 Windows 工作流的成熟逻辑。
-#
-# 用法：仓库 → Actions → 左侧选「构建简体中文版 (Linux arm64 musl)」→ Run workflow
-# 可与原 Windows 工作流共存于同一仓库；Release 标签带 -linux-arm64-musl 后缀，互不覆盖。
-# ---------------------------------------------------------------------------
-
-name: 构建简体中文版 (Linux arm64 musl)
+# PdfCraft 简体中文版 · Linux ARM64 · AppImage + deb（GitHub Actions，单文件自包含）
+# 目标：aarch64-unknown-linux-gnu，glibc 从 2.19 起探测真实可用下限。
+# 运行器：ubuntu-22.04-arm（原生 ARM64，公共仓库免费）。
+# 依赖本仓库：overrides/（补丁/字体/图标/白名单脚本/补充译文）+ tools/（补丁重生成）。
+name: 构建简体中文版 (Linux arm64 AppImage+deb)
 
 on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: '上游分支或 tag。main = 最新开发版（含简体中文）；也可填 v0.2.2 这类 tag'
+        description: '上游分支或 tag（main = 最新开发版，含简体中文）'
         required: true
         default: 'main'
       version_suffix:
-        description: '版本后缀，用来和官方版文件名区分开'
+        description: '版本后缀（区分官方包）'
         required: true
         default: 'zh.1'
-      toolchain_method:
-        description: '交叉工具链：zigbuild（默认）或 musl-cross'
-        type: choice
-        options: [zigbuild, musl-cross]
-        default: zigbuild
       make_release:
-        description: '构建完成后自动创建 Release，方便直接下载'
+        description: '构建后自动创建 Release'
         type: boolean
         default: true
-
-  # 自动跟版：每天 UTC 22:00（北京时间次日 06:00）检查上游最新 Release
-  # schedule:
-  #  - cron: '0 22 * * *'
+  schedule:
+    - cron: '0 22 * * *'   # UTC 22:00 = 北京时间次日 06:00
 
 permissions:
   contents: write
 
 env:
   UPSTREAM: storytold/pdfcraft
+  CRAFT_FONTS_REPO: storytold/craft-fonts
+  CRAFT_FONTS_REF: 8dcdacd5153e64560d109541a47d806f26f048c0
   CRAFT_I18N_REPO: storytold/craft-i18n
   CRAFT_I18N_CATALOG: locales/zh-hans/pdfcraft.tsv
   ZH_CATALOG_LEGACY: crates/ui-egui/src/i18n/zh-hans.tsv
+  ZH_FONT_FAMILY: HarmonyOS Sans SC
+  ZH_FONT_DIR: harmonyos-sans-sc
+  ZH_FONT_FILE: HarmonyOS_Sans_SC_Regular.ttf
+  DEB_PACKAGE: pdfcraft-zh
 
 concurrency:
-  group: zh-hans-linux-arm64-musl
+  group: zh-hans-linux-arm64-packages
   cancel-in-progress: false
 
 jobs:
@@ -63,10 +53,8 @@ jobs:
       release_tag: ${{ steps.r.outputs.release_tag }}
       should_build: ${{ steps.r.outputs.should_build }}
       make_release: ${{ steps.r.outputs.make_release }}
-      reason: ${{ steps.r.outputs.reason }}
     steps:
-      - name: 解析分支 / 版本并校验中文词条
-        id: r
+      - id: r
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,81 +63,35 @@ jobs:
           INPUT_RELEASE: ${{ inputs.make_release }}
         run: |
           set -uo pipefail
-
           skip() {
-            echo "$1"
-            {
-              echo "should_build=false"
-              echo "reason=$1"
-              echo "ref=${ref:-}"
-              echo "sha=${sha:-}"
-              echo "short_sha=${short:-}"
-              echo "version_suffix=${suffix:-zh.1}"
-              echo "release_tag="
-              echo "make_release=false"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
+            { echo "should_build=false"; echo "ref=${ref:-}"; echo "sha=${sha:-}"
+              echo "short_sha=${short:-}"; echo "version_suffix=${suffix:-zh.1}"
+              echo "release_tag="; echo "make_release=false"; } >> "$GITHUB_OUTPUT"
+            echo "$1"; exit 0
           }
-
           ref=""; sha=""; short=""
-
           if [ -n "${INPUT_REF:-}" ]; then
-            ref="$INPUT_REF"
-            suffix="${INPUT_SUFFIX:-zh.1}"
-            make_release="${INPUT_RELEASE:-true}"
-            reason="手动构建 ref=$ref"
+            ref="$INPUT_REF"; suffix="${INPUT_SUFFIX:-zh.1}"; make_release="${INPUT_RELEASE:-true}"
           else
             ref="$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name 2>/dev/null || true)"
-            suffix="zh.1"
-            make_release="true"
-            if [ -z "$ref" ]; then
-              skip "上游还没有 Release，跳过"
-            fi
-            reason="定时跟版：上游最新 Release $ref"
+            suffix="zh.1"; make_release="true"
+            [ -n "$ref" ] || skip "上游还没有 Release，跳过"
           fi
-
           sha="$(gh api "repos/$UPSTREAM/commits/$ref" --jq .sha 2>/dev/null || true)"
-          if [ -z "$sha" ]; then
-            skip "找不到上游 ref '$ref'"
-          fi
+          [ -n "$sha" ] || skip "找不到上游 ref '$ref'"
           short="${sha:0:7}"
-
-          # 校验简体中文词条：新机制（craft-i18n 独立仓库）+ 旧机制（上游仓库内）都查
           i18n_rev="$(gh api "repos/$UPSTREAM/contents/craft-i18n.rev?ref=$ref" --jq .content 2>/dev/null | base64 -d 2>/dev/null | tr -d '[:space:]' || true)"
           if [ -n "$i18n_rev" ]; then
-            if ! gh api "repos/$CRAFT_I18N_REPO/contents/$CRAFT_I18N_CATALOG?ref=$i18n_rev" >/dev/null 2>&1; then
-              echo "::notice::craft-i18n@$i18n_rev 里没有 $CRAFT_I18N_CATALOG，构建出来仍是英文界面，已跳过。"
-              skip "craft-i18n@$i18n_rev 不含简体中文词条，跳过构建"
-            fi
-            echo "上游锁定的 craft-i18n commit：$i18n_rev"
-          elif ! gh api "repos/$UPSTREAM/contents/$ZH_CATALOG_LEGACY?ref=$ref" >/dev/null 2>&1; then
-            echo "::notice::上游 ref '$ref' 不含简体中文词条，构建出来仍是英文界面，已跳过。"
-            skip "ref '$ref' 不含简体中文词条，跳过构建"
+            gh api "repos/$CRAFT_I18N_REPO/contents/$CRAFT_I18N_CATALOG?ref=$i18n_rev" >/dev/null 2>&1 \
+              || skip "craft-i18n@$i18n_rev 不含简体中文词条，跳过"
+          else
+            gh api "repos/$UPSTREAM/contents/$ZH_CATALOG_LEGACY?ref=$ref" >/dev/null 2>&1 \
+              || skip "ref '$ref' 不含简体中文词条，跳过"
           fi
-
-          # 标签带平台后缀：与 Windows 工作流的 release 互不覆盖
           safe_ref="$(printf '%s' "$ref" | tr '/' '-')"
-          release_tag="zh-hans-${safe_ref}-linux-arm64-musl"
-
-          {
-            echo "should_build=true"
-            echo "reason=$reason"
-            echo "ref=$ref"
-            echo "sha=$sha"
-            echo "short_sha=$short"
-            echo "version_suffix=$suffix"
-            echo "release_tag=$release_tag"
-            echo "make_release=$make_release"
-          } >> "$GITHUB_OUTPUT"
-
-          {
-            echo "### 中文版构建目标（Linux arm64 musl）"
-            echo ""
-            echo "- 上游 ref：\`$ref\`"
-            echo "- commit：\`$sha\`"
-            echo "- 版本后缀：\`$suffix\`"
-            echo "- Release 标签：\`$release_tag\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          { echo "should_build=true"; echo "ref=$ref"; echo "sha=$sha"; echo "short_sha=$short"
+            echo "version_suffix=$suffix"; echo "release_tag=zh-hans-${safe_ref}-linux-arm64"
+            echo "make_release=$make_release"; } >> "$GITHUB_OUTPUT"
 
   keepalive:
     name: 保活（防止定时构建被 GitHub 停用）
@@ -157,101 +99,339 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: 距上次提交超过 50 天则补一个空提交
-        shell: bash
+        with: { fetch-depth: 1 }
+      - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           last="$(gh api "repos/${{ github.repository }}/commits?per_page=1" --jq '.[0].commit.committer.date' 2>/dev/null || true)"
-          if [ -z "$last" ]; then
-            echo "::warning::读不到最近提交时间，跳过保活"
-            exit 0
-          fi
+          [ -n "$last" ] || exit 0
           days=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
-          echo "最近一次提交在 $days 天前（$last）"
-          if [ "$days" -lt 50 ]; then
-            echo "无需保活。"
-            exit 0
+          if [ "$days" -ge 50 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: 保活提交 [skip ci]"
+            git push
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit --allow-empty -m "chore: 保活提交，避免定时构建被 GitHub 停用 [skip ci]"
-          git push
-          echo "已补空提交，60 天计时已清零。"
 
   build:
-    name: 构建 Linux arm64 musl 中文包
+    name: 编译并打包 AppImage + deb
     needs: resolve
     if: needs.resolve.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 240
     steps:
-      - name: 说明
-        run: echo "构建 ${{ needs.resolve.outputs.reason }}"
+      - uses: actions/checkout@v4
+        with: { path: builder, fetch-depth: 1 }
 
-      - name: 拉取本仓库（脚本 + overrides + tools）
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          path: builder
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.resolve.outputs.ref }}
+          path: src
           fetch-depth: 1
 
-      # GitHub 跑机器在美国：预装官方源 Rust，脚本检测到 rustup 已存在就不会再走 rsproxy
-      - name: 安装 Rust (stable, aarch64-unknown-linux-musl)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-musl
-
-      # 预置 cargo 配置：脚本只在配置不存在时才写 rsproxy 镜像，这里先占位即可避免
-      - name: 预置 cargo 配置（官方 crates.io 源）
+      - name: 拉取 craft-fonts / craft-i18n
         shell: bash
-        run: |
-          mkdir -p "$HOME/.cargo"
-          if [ ! -f "$HOME/.cargo/config.toml" ] && [ ! -f "$HOME/.cargo/config" ]; then
-            printf '[net]\ngit-fetch-with-cli = true\n' > "$HOME/.cargo/config.toml"
-          fi
-
-      # 核心构建完全复用 Gitee 版脚本（零改动）：
-      #   拉上游/craft-fonts/craft-i18n → 打补丁(失败自动重生成) → 简中字体四道防呆
-      #   → 补充译文 → 交叉编译 aarch64-unknown-linux-musl（动态 musl）→ ELF/字体校验
-      #   → 打包 tar.gz + 许可证/改动声明。产物在 builder/dist/release/
-      - name: 交叉编译并打包（复用 ci/build-linux-arm64-musl.sh）
-        shell: bash
-        env:
-          UPSTREAM_REF: ${{ needs.resolve.outputs.ref }}
-          VERSION_SUFFIX: ${{ needs.resolve.outputs.version_suffix }}
-          TOOLCHAIN_METHOD: ${{ inputs.toolchain_method || 'zigbuild' }}
-          MUSL_LINKAGE: dynamic
-          STRIP_BINARY: 'true'
-          # Release 由下方 gh 步骤负责；脚本内的 Gitee 发布关闭
-          MAKE_RELEASE: 'false'
-          # 以下把脚本里的国内镜像默认值切回官方源（GitHub 跑机器直连更快）
-          PIP_INDEX: 'https://pypi.org/simple'
-          RUSTUP_DIST_SERVER: 'https://static.rust-lang.org'
-          RUSTUP_UPDATE_ROOT: 'https://static.rust-lang.org/rustup'
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 防 CRLF 行尾（Windows 上编辑提交过的脚本会带 \r，先规范化）
-          sed -i 's/\r$//' builder/ci/build-linux-arm64-musl.sh
-          bash builder/ci/build-linux-arm64-musl.sh
+          git clone --depth 1 "https://github.com/$CRAFT_FONTS_REPO.git" craft-fonts
+          git -C craft-fonts fetch --depth 1 origin "$CRAFT_FONTS_REF"
+          git -C craft-fonts checkout -q FETCH_HEAD
+          if [ -f src/craft-i18n.rev ]; then
+            rev="$(tr -d '[:space:]' < src/craft-i18n.rev)"
+            git clone --depth 1 "https://github.com/$CRAFT_I18N_REPO.git" craft-i18n
+            git -C craft-i18n fetch --depth 1 origin "$rev"
+            git -C craft-i18n checkout -q FETCH_HEAD
+            test -s "craft-i18n/$CRAFT_I18N_CATALOG"
+            echo "I18N_DIR=$PWD/craft-i18n" >> "$GITHUB_ENV"
+            echo "CATALOG=$PWD/craft-i18n/$CRAFT_I18N_CATALOG" >> "$GITHUB_ENV"
+          else
+            test -s "src/$ZH_CATALOG_LEGACY"
+            echo "I18N_DIR=" >> "$GITHUB_ENV"
+            echo "CATALOG=$PWD/src/$ZH_CATALOG_LEGACY" >> "$GITHUB_ENV"
+          fi
 
-      - name: 列出产物
+      - name: 应用中文输入修复 + 软光标补丁（失败自动重生成）
         shell: bash
-        run: ls -la builder/dist/release/ builder/dist/release/licenses/
+        run: |
+          set -euo pipefail
+          cjk="$GITHUB_WORKSPACE/builder/overrides/cjk.patch"
+          cursor="$GITHUB_WORKSPACE/builder/overrides/cursor.patch"
+          test -f "$cjk" && test -f "$cursor"
+          mkdir -p .ci-tmp
+          soft=0; [ -f src/crates/ui-egui/src/canvas/page_cursor.rs ] && soft=1
+          ok=0
+          if git -C src apply --check --ignore-whitespace "$cjk"; then
+            if [ "$soft" = 0 ] || git -C src apply --check --ignore-whitespace "$cursor"; then ok=1; fi
+          fi
+          if [ "$ok" = 1 ]; then
+            git -C src apply --ignore-whitespace "$cjk"; cp "$cjk" .ci-tmp/cjk-applied.patch
+            if [ "$soft" = 1 ]; then git -C src apply --ignore-whitespace "$cursor"; cp "$cursor" .ci-tmp/cursor-applied.patch; fi
+          else
+            echo "::warning::仓库补丁与上游不匹配，自动重生成"
+            mkdir -p .ci-tmp/regen
+            cp builder/tools/regen-patch.py builder/tools/draw-cjk-block.rs .ci-tmp/regen/
+            python3 .ci-tmp/regen/regen-patch.py "${{ needs.resolve.outputs.ref }}" --src src --out .ci-tmp/regen/cjk.patch --no-verify
+            git -C src apply --check --ignore-whitespace .ci-tmp/regen/cjk.patch
+            git -C src apply --ignore-whitespace .ci-tmp/regen/cjk.patch
+            cp .ci-tmp/regen/cjk.patch .ci-tmp/cjk-applied.patch
+            if [ "$soft" = 1 ] && [ -f .ci-tmp/regen/cursor.patch ]; then
+              git -C src apply --check --ignore-whitespace .ci-tmp/regen/cursor.patch
+              git -C src apply --ignore-whitespace .ci-tmp/regen/cursor.patch
+              cp .ci-tmp/regen/cursor.patch .ci-tmp/cursor-applied.patch
+            fi
+          fi
+          grep -q "fn is_cjk" src/crates/edit/src/added/layout.rs
+          grep -q "set_startup_update_check(false)" src/apps/pdfcraft/src/main.rs
+          grep -q "fn draw_cjk" src/crates/edit/src/added/draw.rs
+          grep -q "zh-hans build patch" src/crates/edit/src/added/draw.rs
+          if [ "$soft" = 1 ]; then
+            grep -q "fn paint_soft_cursor" src/crates/ui-egui/src/canvas/page_cursor.rs
+            grep -q "PDFCRAFT_SOFT_CURSOR" src/crates/ui-egui/src/canvas/page_cursor.rs
+          fi
+          echo "✅ 补丁校验通过"
 
-      - name: 上传为 Actions 产物
-        uses: actions/upload-artifact@v4
+      - name: 替换图标 + 应用简中字体（含防呆校验）
+        shell: bash
+        run: |
+          set -euo pipefail
+          h=src/assets/app-icon/hicolor/256x256/apps/ai.storyteller.pdfcraft.png
+          [ -f "$h" ] && cp builder/overrides/icons/hicolor-256-app.png "$h"
+          if [ -f builder/overrides/icons/pdfcraft-document.svg ] && [ -f src/assets/app-icon/pdfcraft-document.svg ]; then
+            cp builder/overrides/icons/pdfcraft-document.svg src/assets/app-icon/pdfcraft-document.svg
+          fi
+          sd="builder/overrides/fonts/$ZH_FONT_DIR"; dd="craft-fonts/fonts/$ZH_FONT_DIR"; mf=craft-fonts/fonts/manifest.txt
+          test -f "$sd/$ZH_FONT_FILE" && test -f "$sd/OFL.txt" && test -s "$mf"
+          mkdir -p "$dd"
+          cp "$sd/$ZH_FONT_FILE" "$dd/"; cp "$sd/OFL.txt" "$dd/OFL.txt"
+          cp "$sd/simplified-chinese-manifest.txt" craft-fonts/fonts/simplified-chinese-manifest.txt
+          fsha="$(sha256sum "$dd/$ZH_FONT_FILE" | cut -d' ' -f1)"
+          tmp="$(mktemp)"
+          {
+            grep '^[[:space:]]*#' "$mf" || true
+            grep -v '^[[:space:]]*#' "$mf" | grep -v '^[[:space:]]*$' | awk -F' *[|] *' '$4 !~ /Hans/'
+            printf '%s | Regular | fonts/%s/%s | Hans,Jpan,Latn | OFL-1.1 | fonts/%s/OFL.txt | %s | https://developer.huawei.com/consumer/cn/design/resource-V1\n' \
+              "$ZH_FONT_FAMILY" "$ZH_FONT_DIR" "$ZH_FONT_FILE" "$ZH_FONT_DIR" "$fsha"
+          } > "$tmp"; mv "$tmp" "$mf"
+          hans="$(grep -v '^[[:space:]]*#' "$mf" | grep -v '^[[:space:]]*$' | awk -F' *[|] *' '$4 ~ /Hans/ {print $1}')"
+          grep -qxF "$ZH_FONT_FAMILY" <<<"$hans"
+          [ "$(printf '%s\n' "$hans" | grep -c . || true)" -eq 1 ]
+          sc="$(grep -v '^[[:space:]]*#' "$mf" | grep -v '^[[:space:]]*$' | awk -F' *[|] *' -v w="$ZH_FONT_FAMILY" '$1==w {print $4}')"
+          case ",$(printf '%s' "$sc" | tr -d ' ')," in *,Jpan,*) ;; *) echo "::error::缺少 Jpan"; exit 1;; esac
+          python3 builder/overrides/add-font-whitelist.py src/crates/fonts/src/cjk_scripts.rs "$ZH_FONT_FAMILY"
+          grep -q "\"$ZH_FONT_FAMILY\"" src/crates/fonts/src/cjk_scripts.rs
+          for d in craft-fonts/fonts/*/; do
+            n="$(basename "$d")"; grep -qF "fonts/$n/" "$mf" || rm -rf "$d"
+          done
+          echo "✅ 简中字体就位（唯一 Hans，含 Jpan，已进全嵌入白名单）"
+
+      - name: 校验中文词条 + 补充译文 + 版本号
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$CATALOG"; grep -q '菜单' "$CATALOG"
+          SUPP=builder/overrides/zh-hans-补充译文.tsv
+          if [ -s "$SUPP" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              c="$(printf '%s' "$line" | awk -F'\t' '{print $1}')"
+              s="$(printf '%s' "$line" | awk -F'\t' '{print $2}')"
+              f="$(awk -F'\t' -v c="$c" -v k="$s" '$1==c && $2==k {print "yes"; exit}' "$CATALOG")"
+              [ "$f" = yes ] || printf '%s\n' "$line" >> "$CATALOG"
+            done < "$SUPP"
+          fi
+          base="$(grep -A5 '^\[workspace.package\]' src/Cargo.toml | grep -m1 '^version' | sed 's/.*"\(.*\)".*/\1/')"
+          test -n "$base"
+          echo "BUILD_VERSION=${base}-${{ needs.resolve.outputs.version_suffix }}" >> "$GITHUB_ENV"
+
+      - name: 安装构建依赖 + zig（锁定低 glibc 用）
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake \
+            clang libclang-dev file dpkg-dev desktop-file-utils binutils python3-pip
+          python3 -m pip install --user ziglang cargo-zigbuild
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/.local/bin/zig"
+          chmod +x "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 编译（从 glibc 2.19 起探测真实下限）并校验
+        shell: bash
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: '1'
+          CRAFT_I18N_DIR: ${{ env.I18N_DIR }}
+          CRAFT_I18N_REQUIRED: '1'
+          PDFCRAFT_BUILD_SHA: ${{ needs.resolve.outputs.sha }}
+          PDFCRAFT_VERSION: ${{ env.BUILD_VERSION }}
+        run: |
+          set -euo pipefail
+          PKG="$(awk -F'"' '/^name[[:space:]]*=/ {print $2; exit}' src/apps/pdfcraft/Cargo.toml)"
+          PKG="${PKG:-pdfcraft}"
+          REAL=""
+          for v in 2.19 2.23 2.27 2.28 2.31; do
+            echo "::group::尝试 glibc $v"
+            export CARGO_TARGET_DIR="$PWD/src/target-glibc-$v"
+            if ( cd src && cargo zigbuild --release --target "aarch64-unknown-linux-gnu.$v" -p "$PKG" ); then
+              REAL="$v"; echo "::endgroup::"; echo "✅ glibc $v 链接成功"; break
+            fi
+            echo "::endgroup::"
+            echo "::warning::glibc $v 失败，尝试更高版本"
+          done
+          [ -n "$REAL" ] || { echo "::error::直到 2.31 仍失败，见上方首个报错"; exit 1; }
+          BIN="$(find "$CARGO_TARGET_DIR" -type f -path '*release*' -name pdfcraft | head -1)"
+          test -n "$BIN" && test -f "$BIN"
+          python3 - "$BIN" <<'PY'
+          import sys, struct
+          d = open(sys.argv[1], 'rb').read(64)
+          assert d[:4] == b'\x7fELF'
+          sys.exit(0 if struct.unpack_from('<H', d, 18)[0] == 183 else 1)
+          PY
+          GLIBC_MIN="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1 || true)"
+          [ -n "$GLIBC_MIN" ] || GLIBC_MIN="$REAL"
+          echo "实测最高 glibc 符号版本：$GLIBC_MIN（目标 $REAL）"
+          echo "libstdc++ 符号（如有）："
+          objdump -T "$BIN" | grep -oE 'GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -Vu | tail -3 || true
+          python3 - "$GLIBC_MIN" "$REAL" <<'PY'
+          import sys
+          a = tuple(int(x) for x in sys.argv[1].split('.'))
+          b = tuple(int(x) for x in sys.argv[2].split('.'))
+          sys.exit(0 if a <= b else 1)
+          PY
+          LC_ALL=C grep -a -q -F "$ZH_FONT_FAMILY" "$BIN" || { echo "::error::未嵌入简中字体"; exit 1; }
+          gen="$(find "$CARGO_TARGET_DIR" -name craft_fonts.rs -path '*out*' | head -1 || true)"
+          if [ -n "$gen" ]; then
+            line="$(grep -F "$ZH_FONT_FAMILY" "$gen" | head -1 || true)"
+            case "$line" in *Jpan*) ;; *) echo "::error::字体定义缺少 Jpan"; exit 1;; esac
+          fi
+          strip --strip-unneeded "$BIN" || true
+          LC_ALL=C grep -a -q -F "$ZH_FONT_FAMILY" "$BIN"
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          echo "GLIBC_MIN=$GLIBC_MIN" >> "$GITHUB_ENV"
+          echo "GLIBC_TARGET=$REAL" >> "$GITHUB_ENV"
+          echo "✅ $(file "$BIN")"
+
+      - name: 生成许可证与改动声明
+        shell: bash
+        env:
+          REF: ${{ needs.resolve.outputs.ref }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/licenses
+          for f in LICENSE LICENSE-MIT LICENSE-APACHE NOTICE; do
+            [ -f "src/$f" ] && cp "src/$f" "dist/licenses/$f.txt"
+          done
+          test -s dist/licenses/LICENSE-MIT.txt
+          [ -f .ci-tmp/cjk-applied.patch ] && cp .ci-tmp/cjk-applied.patch dist/licenses/cjk.patch
+          [ -f .ci-tmp/cursor-applied.patch ] && cp .ci-tmp/cursor-applied.patch dist/licenses/cursor.patch
+          {
+            printf 'PdfCraft 简体中文版 · Linux ARM64 (glibc %s) · 非官方构建\n' "$GLIBC_MIN"
+            printf '源码：storytold/pdfcraft @ %s (%s)\n' "$REF" "$SHA"
+            printf '版本：%s\n构建时间：%s\n\n' "$BUILD_VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '本构建修改了程序源码（中文输入绘制/判定、关闭启动联网更新检查、可选软光标）。\n'
+            printf '按 Apache-2.0 §4(b)，被改源文件均带 "zh-hans build patch" 声明；完整补丁见 cjk.patch / cursor.patch。\n'
+            printf '程序主体版权归 ArtCraft Team and the PdfCraft contributors，MIT OR Apache-2.0 双许可。\n'
+            printf '界面简中字体 HarmonyOS Sans SC 由 Huawei Device Co., Ltd. 授权、未经修改随包分发（OFL 见包内）。\n'
+            printf '第三方自动构建，与原作者无隶属或背书关系；未做代码签名。\n\n'
+            printf 'UNOFFICIAL Simplified-Chinese build of PdfCraft for Linux ARM64 (glibc %s).\n' "$GLIBC_MIN"
+            printf 'Modifies program source; modified files carry "zh-hans build patch" notices; patches included.\n'
+            printf 'MIT OR Apache-2.0. Not affiliated with or endorsed by the original authors. Not code-signed.\n'
+          } > dist/licenses/UNOFFICIAL-BUILD-zh-CN.txt
+          printf '上游: %s @ %s\ncommit: %s\n版本: %s\n目标: aarch64-unknown-linux-gnu\n最低glibc: %s\n时间: %s\n' \
+            "$UPSTREAM" "$REF" "$SHA" "$BUILD_VERSION" "$GLIBC_MIN" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > dist/BUILD-INFO.txt
+
+      - name: 打包 deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=.ci-tmp/deb
+          mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/applications" \
+                   "$root/usr/share/icons/hicolor/256x256/apps" "$root/usr/share/doc/$DEB_PACKAGE"
+          install -m755 "$BIN" "$root/usr/bin/pdfcraft"
+          if [ -d src/assets/app-icon/hicolor ]; then cp -r src/assets/app-icon/hicolor/. "$root/usr/share/icons/hicolor/"; fi
+          cp builder/overrides/icons/hicolor-256-app.png "$root/usr/share/icons/hicolor/256x256/apps/ai.storyteller.pdfcraft.png"
+          cat > "$root/usr/share/applications/ai.storyteller.pdfcraft.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=PdfCraft
+          Name[zh_CN]=PdfCraft PDF 编辑器
+          GenericName[zh_CN]=PDF 编辑器
+          Comment[zh_CN]=编辑、合并与创建 PDF
+          Exec=pdfcraft %F
+          TryExec=pdfcraft
+          Icon=ai.storyteller.pdfcraft
+          Terminal=false
+          Categories=Office;Graphics;
+          MimeType=application/pdf;
+          StartupNotify=true
+          DESKTOP
+          cp dist/licenses/* "$root/usr/share/doc/$DEB_PACKAGE/"
+          for d in craft-fonts/fonts/*/; do
+            [ -f "$d/OFL.txt" ] && cp "$d/OFL.txt" "$root/usr/share/doc/$DEB_PACKAGE/OFL-$(basename "$d").txt"
+          done
+          cat > "$root/DEBIAN/control" <<CTRL
+          Package: $DEB_PACKAGE
+          Version: $BUILD_VERSION
+          Architecture: arm64
+          Maintainer: zh-hans unofficial builder <noreply@example.com>
+          Depends: libc6 (>= $GLIBC_MIN), libgcc-s1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libegl1, libgl1, libxcursor1, libxrandr2, libxi6
+          Section: graphics
+          Priority: optional
+          Homepage: https://github.com/$UPSTREAM
+          Description: PdfCraft Simplified-Chinese unofficial build (ARM64)
+           PDF editor with Simplified-Chinese UI. Unofficial third-party build;
+           modifies source (CJK input fixes), see /usr/share/doc/$DEB_PACKAGE.
+           Minimum glibc: $GLIBC_MIN (auto-detected from binary symbols).
+          CTRL
+          dpkg-deb --root-owner-group --build "$root" "dist/${DEB_PACKAGE}_${BUILD_VERSION}_arm64.deb"
+          dpkg-deb --info "dist/${DEB_PACKAGE}_${BUILD_VERSION}_arm64.deb"
+
+      - name: 打包 AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          AD=.ci-tmp/AppDir
+          mkdir -p "$AD/usr/bin" "$AD/usr/share/applications" \
+                   "$AD/usr/share/icons/hicolor/256x256/apps" "$AD/usr/share/doc/pdfcraft"
+          install -m755 "$BIN" "$AD/usr/bin/pdfcraft"
+          cp builder/overrides/icons/hicolor-256-app.png "$AD/usr/share/icons/hicolor/256x256/apps/ai.storyteller.pdfcraft.png"
+          cp builder/overrides/icons/hicolor-256-app.png "$AD/ai.storyteller.pdfcraft.png"
+          cp .ci-tmp/deb/usr/share/applications/ai.storyteller.pdfcraft.desktop "$AD/usr/share/applications/"
+          cp .ci-tmp/deb/usr/share/applications/ai.storyteller.pdfcraft.desktop "$AD/ai.storyteller.pdfcraft.desktop"
+          cp dist/licenses/* "$AD/usr/share/doc/pdfcraft/"
+          cat > "$AD/AppRun" <<'APPRUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/pdfcraft" "$@"
+          APPRUN
+          chmod +x "$AD/AppRun"
+          curl -fsSL --retry 3 -o appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-aarch64.AppImage
+          chmod +x appimagetool
+          ARCH=aarch64 ./appimagetool --appimage-extract-and-run --no-appstream "$AD" "dist/PdfCraft-${BUILD_VERSION}-aarch64.AppImage"
+          file "dist/PdfCraft-${BUILD_VERSION}-aarch64.AppImage"
+
+      - name: 校验和 + 列出产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum ./*.deb ./*.AppImage > SHA256SUMS.txt )
+          ls -la dist dist/licenses
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: pdfcraft-zh-hans-${{ needs.resolve.outputs.short_sha }}-linux-arm64-musl
+          name: pdfcraft-zh-hans-${{ needs.resolve.outputs.short_sha }}-linux-arm64-packages
           path: |
-            builder/dist/release/*.tar.gz
-            builder/dist/release/SHA256SUMS.txt
-            builder/dist/release/BUILD-INFO.txt
-            builder/dist/release/licenses/*
+            dist/*.deb
+            dist/*.AppImage
+            dist/SHA256SUMS.txt
+            dist/BUILD-INFO.txt
+            dist/licenses/*
           if-no-files-found: error
           retention-days: 90
 
@@ -266,66 +446,28 @@ jobs:
           SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
-          BUILD_VERSION="$(awk -F': ' '/^版本:/{print $2}' builder/dist/release/BUILD-INFO.txt)"
-          [ -n "$BUILD_VERSION" ] || { echo "::error::读不到 BUILD-INFO.txt 里的版本号"; exit 1; }
-
-          notes="$RUNNER_TEMP/release-notes.md"
+          notes="$RUNNER_TEMP/notes.md"
           {
-            printf 'PdfCraft 简体中文版（Linux ARM64 / musl）\n\n'
-            printf '> ⚠️ **非官方构建（unofficial build）** —— 第三方自动构建，**不是官方发布**，\n'
-            printf '> 与原项目作者无隶属、赞助或背书关系。程序采用 MIT OR Apache-2.0 双许可。\n'
-            printf '> **本构建修改了程序源码**（中文输入的绘制与判定、关闭启动联网更新检查），\n'
-            printf '> 被改动的源文件都带 `zh-hans build patch` 声明，完整补丁随 Release 附上。\n\n'
-            printf -- '- 源码来源：`%s @ %s`\n' "$UPSTREAM" "$REF"
-            printf -- '- commit：`%s`\n' "$SHA"
-            printf -- '- 完整版本号：`%s`\n' "$BUILD_VERSION"
-            printf -- '- 目标：`aarch64-unknown-linux-musl`（即 linux/arm64 + musl，动态链接）\n'
-            printf -- '- 界面简中字体：`HarmonyOS Sans SC`（已编译进程序，中文不会渲染成方块）\n\n'
+            printf 'PdfCraft 简体中文版（Linux ARM64 / glibc）· AppImage + deb · 非官方构建\n\n'
+            printf '> 第三方自动构建，非官方发布；MIT OR Apache-2.0；修改了源码（补丁见附件）。\n\n'
+            printf -- '- 源码：%s @ %s\n- commit：%s\n- 版本：%s\n' "$UPSTREAM" "$REF" "$SHA" "$BUILD_VERSION"
+            printf -- '- 目标：aarch64-unknown-linux-gnu（linux/arm64）\n'
+            printf -- '- 实测最低 glibc：%s（从 2.19 起探测，取首个可链接版本）\n\n' "$GLIBC_MIN"
+            printf '安装方法：\n'
+            printf '  deb（Debian/Ubuntu ARM64）：sudo apt install ./pdfcraft-zh_%s_arm64.deb\n' "$BUILD_VERSION"
+            printf '  AppImage：chmod +x PdfCraft-%s-aarch64.AppImage && ./PdfCraft-%s-aarch64.AppImage\n' "$BUILD_VERSION" "$BUILD_VERSION"
+            printf '  需要 X11/Wayland 图形会话；deb 会自动拉取 X11/Wayland/GL 运行库。\n'
+            printf '  AppImage 运行需 libfuse2；新系统可用 --appimage-extract-and-run 绕过。\n'
+            printf '  界面语言自动跟随系统；也可在 首选项 → 界面语言 选简体中文。\n\n'
+            printf '附件含许可证、NOTICE、改动声明与本次实际使用的源码补丁。\n'
+            printf '字体署名：HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd.\n'
           } > "$notes"
-          cat >> "$notes" <<'NOTES_EOF'
-          ## 运行方法（Alpine / musl 发行版）
-
-          ```sh
-          apk add libx11 libxcb libxkbcommon libxcursor libxrandr libxi wayland-libs mesa-gl mesa-egl mesa-gles
-          tar xzf pdfcraft-*-linux-arm64-musl.tar.gz && cd pdfcraft-*-linux-arm64-musl
-          sh run.sh          # 便携运行
-          sh install.sh      # 可选：集成到桌面菜单（卸载 sh uninstall.sh）
-          ```
-
-          - 仅适用于 **musl** 系统（需 `/lib/ld-musl-aarch64.so.1`，Alpine 自带）；
-            glibc 系统（Ubuntu/Debian/openEuler 的 ARM 版）不能直接运行本包。
-          - 需要 X11/Wayland 图形会话；界面语言自动跟随系统，
-            也可在 **菜单 → 编辑 → 首选项 → 界面语言 → 简体中文** 手动切换。
-          - 白底页面高对比软光标默认启用，`PDFCRAFT_SOFT_CURSOR=0` 可关闭。
-          - ⚠️ 软件里的「帮助 → 检查更新」指向**官方**发布页（英文包），
-            **下载请回到本仓库的 Releases 页面**。
-
-          ## 许可证、署名与改动声明
-
-          | 附件 | 内容 |
-          |---|---|
-          | `LICENSE-MIT.txt` / `LICENSE-APACHE.txt` | 上游许可证全文 |
-          | `NOTICE.txt` | 上游版权、商标与第三方组件声明 |
-          | `UNOFFICIAL-BUILD-zh-CN.txt` | 本构建改动说明（非官方声明） |
-          | `cjk.patch`（及如有的 `cursor.patch`） | 本次实际使用的源码补丁 |
-
-          便携包内同时含 `LICENSE-MIT`、`LICENSE-APACHE`、`README.md` 及字体许可文件。
-
-          **界面中文字体署名**：本软件使用 **HarmonyOS Sans 字体**，由 Huawei Device Co., Ltd.
-          授权、未经修改地随包分发，许可全文见包内 `OFL-harmonyos-sans-sc.txt`。
-
-          > HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd.
-          NOTES_EOF
-
-          assets=(builder/dist/release/*.tar.gz builder/dist/release/SHA256SUMS.txt builder/dist/release/BUILD-INFO.txt builder/dist/release/licenses/*)
+          assets=(dist/*.deb dist/*.AppImage dist/SHA256SUMS.txt dist/BUILD-INFO.txt dist/licenses/*)
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "Release $TAG 已存在，覆盖产物并刷新说明。"
             gh release upload "$TAG" --repo "$GH_REPO" "${assets[@]}" --clobber
             gh release edit "$TAG" --repo "$GH_REPO" --notes-file "$notes"
           else
             gh release create "$TAG" --repo "$GH_REPO" \
-              --title "PdfCraft 简体中文版 ${BUILD_VERSION} (${SHA:0:7}) · Linux arm64 musl · 非官方构建" \
+              --title "PdfCraft 简体中文版 ${BUILD_VERSION} (${SHA:0:7}) · Linux arm64 AppImage+deb · 非官方" \
               --notes-file "$notes" --latest "${assets[@]}"
           fi
-
-          echo "下载地址：${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG"
