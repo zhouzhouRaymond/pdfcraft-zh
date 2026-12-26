@@ -35,8 +35,8 @@ on:
         default: true
 
   # 自动跟版：每天 UTC 22:00（北京时间次日 06:00）检查上游最新 Release
-  schedule:
-    - cron: '0 22 * * *'
+  # schedule:
+  #  - cron: '0 22 * * *'
 
 permissions:
   contents: write
